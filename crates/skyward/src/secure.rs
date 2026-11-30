@@ -115,14 +115,76 @@ pub fn prepare_installed_libraries() -> Result<Option<PathBuf>> {
             continue;
         }
         let to = dir.join(name);
-        if to.symlink_metadata().is_ok() {
-            fs::remove_file(&to).with_context(|| format!("take away {}", to.display()))?;
+        if name == "libbinder.so" {
+            let mut bytes = fs::read(&from).with_context(|| format!("read {}", from.display()))?;
+            let patched = patch_binder_header(&mut bytes);
+            let mut part = to.clone().into_os_string();
+            part.push(".part");
+            fs::write(&part, &bytes).with_context(|| format!("write {}", Path::new(&part).display()))?;
+            fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .with_context(|| format!("open {} to every user", Path::new(&part).display()))?;
+            fs::rename(&part, &to).with_context(|| format!("put {} in place", to.display()))?;
+            let _ = skyward_sys::kmsg(&format!("patched {patched} libbinder RPC header(s) SYST -> RECO in {}", to.display()));
+        } else {
+            if to.symlink_metadata().is_ok() {
+                fs::remove_file(&to).with_context(|| format!("take away {}", to.display()))?;
+            }
+            std::os::unix::fs::symlink(&from, &to).with_context(|| format!("point {} at {}", to.display(), from.display()))?;
         }
-        std::os::unix::fs::symlink(&from, &to).with_context(|| format!("point {} at {}", to.display(), from.display()))?;
         linked += 1;
     }
     let _ = bundle(RUNTIME_BUNDLE)?;
     Ok((linked > 0).then(|| dir.to_path_buf()))
+}
+
+/// Rewrite ARM64 `MOVZ`/`MOVK` immediate pairs loading Android's full-system
+/// binder RPC header `0x53595354` ("SYST") to recovery's `0x5245434f` ("RECO")
+/// so programs linked against `/mnt/system/system/lib64/libbinder.so` agree on
+/// the Parcel header with recovery's `servicemanager` and `skyward-binder`.
+fn patch_binder_header(bytes: &mut [u8]) -> usize {
+    const MASK: u32 = 0xffff_ffe0;
+    const MOVZ_SYST_LO: u32 = 0x5280_0000 | (0x5354 << 5);
+    const MOVK_SYST_HI: u32 = 0x72a0_0000 | (0x5359 << 5);
+    const MOVZ_RECO_LO: u32 = 0x5280_0000 | (0x434f << 5);
+    const MOVK_RECO_HI: u32 = 0x72a0_0000 | (0x5245 << 5);
+    const MOVZ_SYST_HI: u32 = 0x52a0_0000 | (0x5359 << 5);
+    const MOVK_SYST_LO: u32 = 0x7280_0000 | (0x5354 << 5);
+    const MOVZ_RECO_HI: u32 = 0x52a0_0000 | (0x5245 << 5);
+    const MOVK_RECO_LO: u32 = 0x7280_0000 | (0x434f << 5);
+    const WINDOW: usize = 32;
+
+    let words = bytes.len() / 4;
+    let read_word = |buf: &[u8], idx: usize| -> u32 {
+        let off = idx * 4;
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let write_word = |buf: &mut [u8], idx: usize, val: u32| {
+        let off = idx * 4;
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+
+    let mut patched = 0;
+    for i in 0..words {
+        let w1 = read_word(bytes, i);
+        let (expect_w2, new_w1_base, new_w2_base) = if (w1 & MASK) == MOVZ_SYST_LO {
+            (MOVK_SYST_HI, MOVZ_RECO_LO, MOVK_RECO_HI)
+        } else if (w1 & MASK) == MOVZ_SYST_HI {
+            (MOVK_SYST_LO, MOVZ_RECO_HI, MOVK_RECO_LO)
+        } else {
+            continue;
+        };
+        let rd = w1 & 0x1f;
+        let end = (i + 1 + WINDOW).min(words);
+        for j in (i + 1)..end {
+            if read_word(bytes, j) == (expect_w2 | rd) {
+                write_word(bytes, i, new_w1_base | rd);
+                write_word(bytes, j, new_w2_base | rd);
+                patched += 1;
+                break;
+            }
+        }
+    }
+    patched
 }
 
 /// Where [`prepare_installed_libraries`] linked the installed system's
