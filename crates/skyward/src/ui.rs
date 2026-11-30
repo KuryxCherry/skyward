@@ -2370,6 +2370,9 @@ impl Pages<'_> {
             }
             decrypt::Ended::Opened(Err(why)) => {
                 skyward_sys::kmsg(&format!("the data partition stays closed: {why}"))?;
+                if let Err(e) = settings::save_logs(true, true) {
+                    let _ = skyward_sys::kmsg(&format!("persistent logs were not kept in /metadata: {e:#}"));
+                }
                 // The update the system asked for cannot be read, and
                 // is done with.
                 if self.pending.take().is_some() {
@@ -2385,6 +2388,9 @@ impl Pages<'_> {
             }
             decrypt::Ended::Unlocked(Err(why)) => {
                 skyward_sys::kmsg(&format!("what was entered did not open the user's files: {why}"))?;
+                if let Err(e) = settings::save_logs(true, true) {
+                    let _ = skyward_sys::kmsg(&format!("persistent logs were not kept in /metadata: {e:#}"));
+                }
                 self.app.unlock_failed(why, now);
             }
         }
@@ -2670,7 +2676,20 @@ impl Pages<'_> {
                     false => PathBuf::from(TMP_LOGS),
                 };
                 match export_logs(recovery, kernel, &into, self.app.state.zone()) {
-                    Ok(folder) => self.app.report(&skyward_ui::fmt::exported(self.app.state.lang, &folder.display().to_string()), now),
+                    Ok(folder) => {
+                        let shown = if storage {
+                            folder
+                        } else {
+                            match settings::save_logs(recovery, kernel) {
+                                Ok(kept) => kept,
+                                Err(e) => {
+                                    let _ = skyward_sys::kmsg(&format!("persistent logs were not kept in /metadata: {e:#}"));
+                                    folder
+                                }
+                            }
+                        };
+                        self.app.report(&skyward_ui::fmt::exported(self.app.state.lang, &shown.display().to_string()), now);
+                    }
                     Err(e) => self.app.report(&skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")), now),
                 }
             }

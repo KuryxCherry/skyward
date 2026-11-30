@@ -9,10 +9,11 @@ use skyward_block::mount;
 use skyward_ui::settings::{Kept, Settings};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const METADATA: &str = "/metadata";
 const FOLDER: &str = "/metadata/skyward";
+const LAST_LOGS: &str = "/metadata/skyward/last";
 const FILE: &str = "/metadata/skyward/settings.json";
 /// What a write goes into first, to be moved over the file whole.
 const WRITING: &str = "/metadata/skyward/settings.json.new";
@@ -62,6 +63,41 @@ fn write_file(settings: &Settings) -> Result<()> {
     file.sync_all().with_context(|| format!("write {WRITING}"))?;
     fs::rename(WRITING, FILE).with_context(|| format!("move {WRITING} over {FILE}"))?;
     File::open(FOLDER).and_then(|folder| folder.sync_all()).with_context(|| format!("write {FOLDER}"))
+}
+
+/// Persist a snapshot of the recovery and/or kernel log into
+/// `/metadata/skyward/last` so logs survive reboot even when `/data` is
+/// locked and no computer is attached. `/metadata` is made writable only
+/// while writing.
+pub fn save_logs(recovery: bool, kernel: bool) -> Result<PathBuf> {
+    let folder = PathBuf::from(LAST_LOGS);
+    with_metadata(|| {
+        skyward_vab::metadata_writable(true)?;
+        let wrote = write_logs(&folder, recovery, kernel);
+        let back = skyward_vab::metadata_writable(false);
+        wrote?;
+        back
+    })?;
+    Ok(folder)
+}
+
+fn write_logs(folder: &Path, recovery: bool, kernel: bool) -> Result<()> {
+    fs::create_dir_all(folder).with_context(|| format!("make {}", folder.display()))?;
+    let write_one = |name: &str, bytes: &[u8]| -> Result<()> {
+        let path = folder.join(name);
+        let mut file = File::create(&path).with_context(|| format!("make {}", path.display()))?;
+        file.write_all(bytes).with_context(|| format!("write {}", path.display()))?;
+        file.sync_all().with_context(|| format!("write {}", path.display()))
+    };
+    if recovery {
+        let bytes = fs::read(skyward_sys::LOG).with_context(|| format!("read {}", skyward_sys::LOG))?;
+        write_one("recovery.log", &bytes)?;
+    }
+    if kernel {
+        let text = skyward_sys::kernel_log()?;
+        write_one("kernel.log", text.as_bytes())?;
+    }
+    File::open(folder).and_then(|dir| dir.sync_all()).with_context(|| format!("sync {}", folder.display()))
 }
 
 /// Do `work` on /metadata, mounted read-only for the moment where it is not

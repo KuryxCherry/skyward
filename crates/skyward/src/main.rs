@@ -571,6 +571,19 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     for path in load_modules(cfg, &cfg.modules.load)? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
+    let folders = module_folders(cfg)?;
+    if !Path::new("/dev/smcinvoke").exists()
+        && folders.iter().any(|dir| dir.join("smcinvoke_dlkm.ko").is_file())
+    {
+        for path in skyward_modules::load(&folders, &["smcinvoke_dlkm".to_string()])? {
+            skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+        }
+        if let Err(e) = skyward_sys::wait_file(Path::new("/dev/smcinvoke"), FILES_MADE) {
+            skyward_sys::kmsg(&format!("/dev/smcinvoke did not appear: {e:#}"))?;
+        }
+    }
+    let nodes = skyward_sys::ueventd::apply()?;
+    skyward_sys::kmsg(&format!("{nodes} device nodes given the owner their phone describes after module load"))?;
     if !cfg.owners.is_empty() {
         let (handed, missing) = hand_over(&cfg.owners)?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
@@ -625,7 +638,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     for line in keys::describe(&steps) {
         skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
     }
-    keys::start(&steps, &module_folders(cfg)?)?;
+    keys::start(&steps, &folders)?;
     agree_on_the_notes_key(&registering)
 }
 
@@ -907,7 +920,7 @@ fn recovery() -> Result<()> {
 /// reason goes to the kernel log instead.
 #[cfg(target_os = "android")]
 fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_config::Service>> {
-    match skyward_vab::mount_partitions(slot) {
+    let programs = match skyward_vab::mount_partitions(slot) {
         Ok(mounts) => {
             for d in &mounts.damaged {
                 skyward_sys::kmsg(&format!("super: {d}"))?;
@@ -923,13 +936,17 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
             if let Err(e) = bring_up(cfg, slot, found) {
                 skyward_sys::kmsg(&format!("devices not brought up: {e:#}"))?;
             }
-            Ok(programs)
+            programs
         }
         Err(e) => {
             skyward_sys::kmsg(&format!("partitions not mounted: {e:#}"))?;
-            Ok(Vec::new())
+            Vec::new()
         }
+    };
+    if let Err(e) = settings::save_logs(true, true) {
+        skyward_sys::kmsg(&format!("persistent logs were not kept in /metadata: {e:#}"))?;
     }
+    Ok(programs)
 }
 
 fn info(config: &str) -> Result<()> {

@@ -65,8 +65,11 @@ pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
         let (s, who, given) = readied(program, libraries, &known)?;
         if s.oneshot {
             let status = to_its_end(&s, &who, &given)?;
-            ensure!(status.success(), "{} {} ended: {status}", s.path, s.args.join(" "));
-            skyward_sys::kmsg(&format!("ran {} {}", s.path, s.args.join(" ")))?;
+            if status.success() {
+                skyward_sys::kmsg(&format!("ran {} {}", s.path, s.args.join(" ")))?;
+            } else {
+                skyward_sys::kmsg(&format!("{} {} ended: {status}, continuing", s.path, s.args.join(" ")))?;
+            }
             continue;
         }
         if program.anew {
@@ -431,13 +434,39 @@ fn supervise(s: &Service, who: &Credentials, given: &Given) -> ! {
 
 /// Start the program and wait for it to end.
 fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
+    use std::io::Read;
     let handed = given.make()?;
-    let mut child = command(s, who, given, &handed).spawn().with_context(|| format!("start {}", s.path))?;
+    let mut cmd = command(s, who, given, &handed);
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("start {}", s.path))?;
     // The program has its sockets now, and as init does, the recovery
     // keeps none of them open itself.
     drop(handed);
+    let mut tail = Vec::new();
+    if let Some(mut err) = child.stderr.take() {
+        let mut buf = [0u8; 512];
+        loop {
+            match err.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tail.extend_from_slice(&buf[..n]);
+                    if tail.len() > 512 {
+                        tail.drain(..tail.len() - 512);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
     let status = child.wait().context("wait for it")?;
-    Ok(format!("pid {} ended: {status}", child.id()))
+    let msg = String::from_utf8_lossy(&tail);
+    let msg = msg.trim();
+    if msg.is_empty() {
+        Ok(format!("pid {} ended: {status}", child.id()))
+    } else {
+        Ok(format!("pid {} ended: {status}: {}", child.id(), msg.replace('\n', " | ")))
+    }
 }
 
 /// The program as it is started: with what it is given, from the top of the
