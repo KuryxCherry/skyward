@@ -808,7 +808,7 @@ mod tests {
             (include_str!("../../../devices/athens.toml"), "OS4.0.4.0.XPICNXM"),
             (include_str!("../../../devices/fuxi.toml"), "OS3.0.309.0.WMCCNXM"),
             (include_str!("../../../devices/nuwa.toml"), "OS3.0.312.0.WMBCNXM"),
-            (include_str!("../../../devices/socrates.toml"), "OS3.0.304.0.WMKCNXM"),
+            (include_str!("../../../devices/socrates.toml"), "lineage-24.0-20261128"),
             (include_str!("../../../devices/houji.toml"), "OS3.0.307.0.WNCCNXM"),
             (include_str!("../../../devices/shennong.toml"), "OS3.0.309.0.WNBCNXM"),
             (include_str!("../../../devices/aurora.toml"), "OS3.0.308.0.WNACNXM"),
@@ -823,7 +823,7 @@ mod tests {
         ] {
             let stock = DeviceConfig::parse(text).unwrap().stock.expect("a stock build to build on");
             assert_eq!(stock.version, version);
-            assert!(stock.package.ends_with(".zip") && stock.package.contains(&format!("/{version}/")), "{}", stock.package);
+            assert!(stock.package.ends_with(".zip") && stock.package.contains(version), "{}", stock.package);
         }
     }
 
@@ -971,9 +971,14 @@ mod tests {
         let [settings, address] = &wlan.firmware[..] else { panic!("its settings and its MAC address") };
         assert!(!settings.optional, "the driver does not start without its settings");
         assert_eq!((address.partition.as_deref(), address.path.as_str(), address.optional), (Some("persist"), "kiwi_v2/wlan_mac.bin", true));
-        let required = Wlan { firmware: vec![settings.clone(), Firmware { optional: false, ..address.clone() }], ..wlan.clone() };
+        assert_eq!(wlan.libraries, ["/system/lib64", "/vendor/lib64"], "the recovery's own libraries come first");
+        let required = Wlan {
+            firmware: vec![settings.clone(), Firmware { optional: false, ..address.clone() }],
+            libraries: ishtar.libraries.clone(),
+            ..wlan.clone()
+        };
         assert_eq!(required, ishtar, "the 13 Ultra's chip, driven the same");
-        assert_eq!(cfg.update.expect("its update server is known").server, "https://update.miui.com/updates/miotaV3.php");
+        assert!(cfg.update.is_none(), "LineageOS does not query Xiaomi's MIUI update server");
     }
 
     #[test]

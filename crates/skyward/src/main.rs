@@ -299,7 +299,6 @@ fn main() -> Result<()> {
                 .map(Started::from)
                 .collect();
             let libraries = secure::libraries()?;
-            let _ = secure::prepare_installed_libraries();
             services::start(&services, libraries.as_deref())?;
             keys::start(&keys::found(slot, libraries.as_deref())?.steps?, &module_folders(&cfg)?)?;
             loop {
@@ -928,14 +927,6 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
             }
             for m in &mounts.partitions {
                 skyward_sys::kmsg(&format!("mounted {} on {} ({})", m.partition, m.mount_point.display(), m.filesystem))?;
-            }
-            match secure::prepare_installed_libraries() {
-                Ok(Some(dir)) => {
-                    let runtime = secure::installed_runtime().map_or_else(|| "none".to_string(), |(loader, _)| loader.display().to_string());
-                    skyward_sys::kmsg(&format!("installed system shared libraries linked at {}, runtime loader: {runtime}", dir.display()))?;
-                }
-                Ok(None) => {}
-                Err(e) => skyward_sys::kmsg(&format!("installed system shared libraries not linked: {e:#}"))?,
             }
             let found = secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref()));
             let steps = found.as_ref().ok().and_then(|found| found.steps.as_deref().ok());

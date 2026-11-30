@@ -31,11 +31,9 @@ const VENDOR_INTERFACE: &str = "ro.vndk.version";
 const RECOVERY_DESCRIPTIONS: &str = "/system/etc/vintf/manifest";
 const PHONE_DESCRIPTION: &str = "phone.xml";
 
-/// The name init knows the service directory by, the program it runs, and
-/// the property newer Android libbinder waits on before talking to it.
+/// The name init knows the service directory by, and the program it runs.
 const DIRECTORY_SERVICE: &str = "servicemanager";
 const DIRECTORY_PROGRAM: &str = "/system/bin/servicemanager";
-const DIRECTORY_READY: &str = "servicemanager.ready";
 
 /// Where init says which process each of its services runs as, one
 /// property per service, the service's name following this.
@@ -53,7 +51,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const EARLY_LOADER: &str = "/system/bin/bootstrap/linker64";
 const RUNTIME_BUNDLE: &str = "com.android.runtime";
 const BUNDLE_LOADER: &str = "bin/linker64";
-const BUNDLE_BIONIC: &str = "lib64/bionic";
 
 /// Which programs may register which hardware services, and where the
 /// directory for those services looks for that.
@@ -77,131 +74,6 @@ const DIRECTORY_OFF: &str = "hwservicemanager.disabled";
 /// system carries. A recovery has no framework of its own, so this is read
 /// as the framework's description of what it offers.
 const RECOVERY_MANIFEST: &str = "/system/etc/vintf/manifest.xml";
-
-/// Where the installed system's non-bionic LL-NDK, C++ and Binder shared
-/// libraries are exposed for vendor/odm programs whose partitions were
-/// built against a newer Android / libc++ than the stock recovery carries.
-const INSTALLED_SYSTEM_LIBS: &str = "/skyward/run/syslib";
-const INSTALLED_SYSTEM_SRC: &str = "/mnt/system/system/lib64";
-const SYSTEM_SHARED_LIBS: [&str; 9] = [
-    "libc++.so",
-    "liblog.so",
-    "libbase.so",
-    "libutils.so",
-    "libcutils.so",
-    "libvndksupport.so",
-    "libapexsupport.so",
-    "libbinder.so",
-    "libbinder_ndk.so",
-];
-
-/// Link the installed system's shared libraries into [`INSTALLED_SYSTEM_LIBS`]
-/// and mount its runtime bundle so vendor/odm binaries built against a newer
-/// Android bionic/libc++/libbinder than the stock recovery carries can run
-/// under the installed system's own loader and runtime libraries.
-pub fn prepare_installed_libraries() -> Result<Option<PathBuf>> {
-    let src_dir = Path::new(INSTALLED_SYSTEM_SRC);
-    if !src_dir.is_dir() {
-        return Ok(None);
-    }
-    let dir = Path::new(INSTALLED_SYSTEM_LIBS);
-    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .with_context(|| format!("open {} to every user", dir.display()))?;
-    let mut linked = 0;
-    for name in SYSTEM_SHARED_LIBS {
-        let from = src_dir.join(name);
-        if !from.is_file() {
-            continue;
-        }
-        let to = dir.join(name);
-        if name == "libbinder.so" {
-            let mut bytes = fs::read(&from).with_context(|| format!("read {}", from.display()))?;
-            let patched = patch_binder_header(&mut bytes);
-            let mut part = to.clone().into_os_string();
-            part.push(".part");
-            fs::write(&part, &bytes).with_context(|| format!("write {}", Path::new(&part).display()))?;
-            fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .with_context(|| format!("open {} to every user", Path::new(&part).display()))?;
-            fs::rename(&part, &to).with_context(|| format!("put {} in place", to.display()))?;
-            let _ = skyward_sys::kmsg(&format!("patched {patched} libbinder RPC header(s) SYST -> RECO in {}", to.display()));
-        } else {
-            if to.symlink_metadata().is_ok() {
-                fs::remove_file(&to).with_context(|| format!("take away {}", to.display()))?;
-            }
-            std::os::unix::fs::symlink(&from, &to).with_context(|| format!("point {} at {}", to.display(), from.display()))?;
-        }
-        linked += 1;
-    }
-    let _ = bundle(RUNTIME_BUNDLE)?;
-    Ok((linked > 0).then(|| dir.to_path_buf()))
-}
-
-/// Rewrite ARM64 `MOVZ`/`MOVK` immediate pairs loading Android's full-system
-/// binder RPC header `0x53595354` ("SYST") to recovery's `0x5245434f` ("RECO")
-/// so programs linked against `/mnt/system/system/lib64/libbinder.so` agree on
-/// the Parcel header with recovery's `servicemanager` and `skyward-binder`.
-fn patch_binder_header(bytes: &mut [u8]) -> usize {
-    const MASK: u32 = 0xffff_ffe0;
-    const MOVZ_SYST_LO: u32 = 0x5280_0000 | (0x5354 << 5);
-    const MOVK_SYST_HI: u32 = 0x72a0_0000 | (0x5359 << 5);
-    const MOVZ_RECO_LO: u32 = 0x5280_0000 | (0x434f << 5);
-    const MOVK_RECO_HI: u32 = 0x72a0_0000 | (0x5245 << 5);
-    const MOVZ_SYST_HI: u32 = 0x52a0_0000 | (0x5359 << 5);
-    const MOVK_SYST_LO: u32 = 0x7280_0000 | (0x5354 << 5);
-    const MOVZ_RECO_HI: u32 = 0x52a0_0000 | (0x5245 << 5);
-    const MOVK_RECO_LO: u32 = 0x7280_0000 | (0x434f << 5);
-    const WINDOW: usize = 32;
-
-    let words = bytes.len() / 4;
-    let read_word = |buf: &[u8], idx: usize| -> u32 {
-        let off = idx * 4;
-        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-    };
-    let write_word = |buf: &mut [u8], idx: usize, val: u32| {
-        let off = idx * 4;
-        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
-    };
-
-    let mut patched = 0;
-    for i in 0..words {
-        let w1 = read_word(bytes, i);
-        let (expect_w2, new_w1_base, new_w2_base) = if (w1 & MASK) == MOVZ_SYST_LO {
-            (MOVK_SYST_HI, MOVZ_RECO_LO, MOVK_RECO_HI)
-        } else if (w1 & MASK) == MOVZ_SYST_HI {
-            (MOVK_SYST_LO, MOVZ_RECO_HI, MOVK_RECO_LO)
-        } else {
-            continue;
-        };
-        let rd = w1 & 0x1f;
-        let end = (i + 1 + WINDOW).min(words);
-        for j in (i + 1)..end {
-            if read_word(bytes, j) == (expect_w2 | rd) {
-                write_word(bytes, i, new_w1_base | rd);
-                write_word(bytes, j, new_w2_base | rd);
-                patched += 1;
-                break;
-            }
-        }
-    }
-    patched
-}
-
-/// Where [`prepare_installed_libraries`] linked the installed system's
-/// shared libraries, if prepared.
-pub fn installed_libraries() -> Option<PathBuf> {
-    let dir = Path::new(INSTALLED_SYSTEM_LIBS);
-    dir.is_dir().then(|| dir.to_path_buf())
-}
-
-/// The installed system's dynamic loader and matching bionic library
-/// directory inside its mounted runtime bundle, if available.
-pub fn installed_runtime() -> Option<(PathBuf, PathBuf)> {
-    let root = Path::new(BUNDLE_MOUNT).join(RUNTIME_BUNDLE);
-    let loader = root.join(BUNDLE_LOADER);
-    let bionic = root.join(BUNDLE_BIONIC);
-    (loader.is_file() && bionic.is_dir()).then_some((loader, bionic))
-}
 
 /// What the directory for the phone's hardware services of the older kind
 /// needs before it will run inside a recovery. The program is the installed
@@ -382,13 +254,6 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
         skyward_sys::set_prop("ctl.restart", DIRECTORY_SERVICE).context("have the service directory start again")?;
         answering_again(was)?;
         register_again(&registered)?;
-    }
-    // Full-system libbinder waits for servicemanager.ready=true in
-    // defaultServiceManager(), while a recovery's servicemanager does not set
-    // it; mark it ready once the directory is answering.
-    if skyward_sys::prop(DIRECTORY_READY).as_deref() != Some("true") {
-        skyward_sys::set_prop(DIRECTORY_READY, "true").context("mark the service directory ready")?;
-        skyward_sys::kmsg(&format!("{DIRECTORY_READY} set to true"))?;
     }
     Ok(())
 }
