@@ -75,6 +75,59 @@ const DIRECTORY_OFF: &str = "hwservicemanager.disabled";
 /// as the framework's description of what it offers.
 const RECOVERY_MANIFEST: &str = "/system/etc/vintf/manifest.xml";
 
+/// Where the installed system's non-bionic LL-NDK, C++ and Binder shared
+/// libraries are exposed for vendor/odm programs whose partitions were
+/// built against a newer Android / libc++ than the stock recovery carries.
+const INSTALLED_SYSTEM_LIBS: &str = "/skyward/run/syslib";
+const INSTALLED_SYSTEM_SRC: &str = "/mnt/system/system/lib64";
+const SYSTEM_SHARED_LIBS: [&str; 9] = [
+    "libc++.so",
+    "liblog.so",
+    "libbase.so",
+    "libutils.so",
+    "libcutils.so",
+    "libvndksupport.so",
+    "libapexsupport.so",
+    "libbinder.so",
+    "libbinder_ndk.so",
+];
+
+/// Link the installed system's non-bionic shared libraries into
+/// [`INSTALLED_SYSTEM_LIBS`] so vendor/odm binaries get a matching libc++
+/// and system libbinder without overriding recovery's bionic for
+/// `/system/bin/linker64`.
+pub fn prepare_installed_libraries() -> Result<Option<PathBuf>> {
+    let src_dir = Path::new(INSTALLED_SYSTEM_SRC);
+    if !src_dir.is_dir() {
+        return Ok(None);
+    }
+    let dir = Path::new(INSTALLED_SYSTEM_LIBS);
+    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .with_context(|| format!("open {} to every user", dir.display()))?;
+    let mut linked = 0;
+    for name in SYSTEM_SHARED_LIBS {
+        let from = src_dir.join(name);
+        if !from.is_file() {
+            continue;
+        }
+        let to = dir.join(name);
+        if to.symlink_metadata().is_ok() {
+            fs::remove_file(&to).with_context(|| format!("take away {}", to.display()))?;
+        }
+        std::os::unix::fs::symlink(&from, &to).with_context(|| format!("point {} at {}", to.display(), from.display()))?;
+        linked += 1;
+    }
+    Ok((linked > 0).then(|| dir.to_path_buf()))
+}
+
+/// Where [`prepare_installed_libraries`] linked the installed system's
+/// shared libraries, if prepared.
+pub fn installed_libraries() -> Option<PathBuf> {
+    let dir = Path::new(INSTALLED_SYSTEM_LIBS);
+    dir.is_dir().then(|| dir.to_path_buf())
+}
+
 /// What the directory for the phone's hardware services of the older kind
 /// needs before it will run inside a recovery. The program is the installed
 /// system's own: it is built to run before any partition is mounted, so it

@@ -696,7 +696,11 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if socket.exists() {
         fs::remove_file(&socket).with_context(|| format!("take away {}", socket.display()))?;
     }
-    let mut path: Vec<String> = cfg.libraries.clone();
+    let mut path: Vec<String> = Vec::new();
+    if let Some(dir) = crate::secure::installed_libraries() {
+        path.push(dir.to_string_lossy().into_owned());
+    }
+    path.extend(cfg.libraries.iter().cloned());
     if let Some(dir) = libraries {
         path.push(dir.to_string_lossy().into_owned());
     }

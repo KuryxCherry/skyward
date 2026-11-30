@@ -116,6 +116,30 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
     if let Some(dir) = libraries {
         s.libraries.push(dir.to_string_lossy().into_owned());
     }
+    if (s.path.starts_with("/vendor/") || s.path.starts_with("/odm/"))
+        && let Some(syslib) = crate::secure::installed_libraries()
+    {
+        let syslib = syslib.to_string_lossy().into_owned();
+        let mut reordered = vec![syslib];
+        let mut recovery_sys = false;
+        for dir in s.libraries.drain(..) {
+            if dir == "/system/lib64" {
+                recovery_sys = true;
+            } else if dir == "/vendor/lib64" || dir == "/vendor/lib64/hw" || dir == "/odm/lib64" {
+                reordered.push(dir);
+            } else {
+                if recovery_sys {
+                    reordered.push("/system/lib64".to_string());
+                    recovery_sys = false;
+                }
+                reordered.push(dir);
+            }
+        }
+        if recovery_sys {
+            reordered.push("/system/lib64".to_string());
+        }
+        s.libraries = reordered;
+    }
     let who = Credentials::of(&s, known)?;
     let given = Given::of(program, known)?;
     if who.uid != 0 && carries_capabilities(&s.path)? {
