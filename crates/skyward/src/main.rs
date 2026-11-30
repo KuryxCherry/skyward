@@ -930,7 +930,10 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
                 skyward_sys::kmsg(&format!("mounted {} on {} ({})", m.partition, m.mount_point.display(), m.filesystem))?;
             }
             match secure::prepare_installed_libraries() {
-                Ok(Some(dir)) => skyward_sys::kmsg(&format!("installed system shared libraries linked at {}", dir.display()))?,
+                Ok(Some(dir)) => {
+                    let runtime = secure::installed_runtime().map_or_else(|| "none".to_string(), |(loader, _)| loader.display().to_string());
+                    skyward_sys::kmsg(&format!("installed system shared libraries linked at {}, runtime loader: {runtime}", dir.display()))?;
+                }
                 Ok(None) => {}
                 Err(e) => skyward_sys::kmsg(&format!("installed system shared libraries not linked: {e:#}"))?,
             }

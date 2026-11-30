@@ -51,6 +51,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const EARLY_LOADER: &str = "/system/bin/bootstrap/linker64";
 const RUNTIME_BUNDLE: &str = "com.android.runtime";
 const BUNDLE_LOADER: &str = "bin/linker64";
+const BUNDLE_BIONIC: &str = "lib64/bionic";
 
 /// Which programs may register which hardware services, and where the
 /// directory for those services looks for that.
@@ -92,10 +93,10 @@ const SYSTEM_SHARED_LIBS: [&str; 9] = [
     "libbinder_ndk.so",
 ];
 
-/// Link the installed system's non-bionic shared libraries into
-/// [`INSTALLED_SYSTEM_LIBS`] so vendor/odm binaries get a matching libc++
-/// and system libbinder without overriding recovery's bionic for
-/// `/system/bin/linker64`.
+/// Link the installed system's shared libraries into [`INSTALLED_SYSTEM_LIBS`]
+/// and mount its runtime bundle so vendor/odm binaries built against a newer
+/// Android bionic/libc++/libbinder than the stock recovery carries can run
+/// under the installed system's own loader and runtime libraries.
 pub fn prepare_installed_libraries() -> Result<Option<PathBuf>> {
     let src_dir = Path::new(INSTALLED_SYSTEM_SRC);
     if !src_dir.is_dir() {
@@ -118,6 +119,7 @@ pub fn prepare_installed_libraries() -> Result<Option<PathBuf>> {
         std::os::unix::fs::symlink(&from, &to).with_context(|| format!("point {} at {}", to.display(), from.display()))?;
         linked += 1;
     }
+    let _ = bundle(RUNTIME_BUNDLE)?;
     Ok((linked > 0).then(|| dir.to_path_buf()))
 }
 
@@ -126,6 +128,15 @@ pub fn prepare_installed_libraries() -> Result<Option<PathBuf>> {
 pub fn installed_libraries() -> Option<PathBuf> {
     let dir = Path::new(INSTALLED_SYSTEM_LIBS);
     dir.is_dir().then(|| dir.to_path_buf())
+}
+
+/// The installed system's dynamic loader and matching bionic library
+/// directory inside its mounted runtime bundle, if available.
+pub fn installed_runtime() -> Option<(PathBuf, PathBuf)> {
+    let root = Path::new(BUNDLE_MOUNT).join(RUNTIME_BUNDLE);
+    let loader = root.join(BUNDLE_LOADER);
+    let bionic = root.join(BUNDLE_BIONIC);
+    (loader.is_file() && bionic.is_dir()).then_some((loader, bionic))
 }
 
 /// What the directory for the phone's hardware services of the older kind
@@ -230,6 +241,8 @@ fn bundle(name: &str) -> Result<Option<PathBuf>> {
     let (offset, length) = image(&file)?;
     let device = skyward_block::loopdev::attach(&file, offset, length)?;
     fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+    fs::set_permissions(BUNDLE_MOUNT, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .with_context(|| format!("open {BUNDLE_MOUNT} to every user"))?;
     skyward_block::mount::mount_ro(&device, &at)?;
     Ok(Some(at))
 }

@@ -696,11 +696,22 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if socket.exists() {
         fs::remove_file(&socket).with_context(|| format!("take away {}", socket.display()))?;
     }
+    let runtime = crate::secure::installed_runtime();
     let mut path: Vec<String> = Vec::new();
+    if let Some((_, bionic)) = &runtime {
+        path.push(bionic.to_string_lossy().into_owned());
+    }
     if let Some(dir) = crate::secure::installed_libraries() {
         path.push(dir.to_string_lossy().into_owned());
     }
-    path.extend(cfg.libraries.iter().cloned());
+    let mut recovery_sys = false;
+    for dir in &cfg.libraries {
+        if runtime.is_some() && dir == "/system/lib64" {
+            recovery_sys = true;
+        } else {
+            path.push(dir.clone());
+        }
+    }
     if let Some(dir) = libraries {
         path.push(dir.to_string_lossy().into_owned());
     }
@@ -709,7 +720,18 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
             path.push(shared.to_string());
         }
     }
-    let mut child = Process::new(&cfg.supplicant)
+    if recovery_sys {
+        path.push("/system/lib64".to_string());
+    }
+    let mut cmd = match &runtime {
+        Some((loader, _)) => {
+            let mut cmd = Process::new(loader);
+            cmd.arg(&cfg.supplicant);
+            cmd
+        }
+        None => Process::new(&cfg.supplicant),
+    };
+    let mut child = cmd
         .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
         .arg(&settings)
         .env("LD_LIBRARY_PATH", path.join(":"))

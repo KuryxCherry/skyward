@@ -7,9 +7,9 @@ use skyward_programs::secure::Started;
 use skyward_sys::ueventd;
 use skyward_vab::Mounted;
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -116,9 +116,32 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
     if let Some(dir) = libraries {
         s.libraries.push(dir.to_string_lossy().into_owned());
     }
-    if (s.path.starts_with("/vendor/") || s.path.starts_with("/odm/"))
-        && let Some(syslib) = crate::secure::installed_libraries()
-    {
+    let who = Credentials::of(&s, known)?;
+    let mut given = Given::of(program, known)?;
+    let has_caps = who.uid != 0 && carries_capabilities(&s.path)?;
+    let use_installed = (s.path.starts_with("/vendor/") || s.path.starts_with("/odm/"))
+        && !has_caps
+        && Path::new(&s.path).file_name() != Some(OsStr::new("sh"))
+        && is_elf(&s.path);
+    if use_installed && let Some((loader, bionic)) = crate::secure::installed_runtime() {
+        given.loader = Some(loader);
+        let mut reordered = vec![bionic.to_string_lossy().into_owned()];
+        if let Some(syslib) = crate::secure::installed_libraries() {
+            reordered.push(syslib.to_string_lossy().into_owned());
+        }
+        let mut recovery_sys = false;
+        for dir in s.libraries.drain(..) {
+            if dir == "/system/lib64" {
+                recovery_sys = true;
+            } else {
+                reordered.push(dir);
+            }
+        }
+        if recovery_sys {
+            reordered.push("/system/lib64".to_string());
+        }
+        s.libraries = reordered;
+    } else if use_installed && let Some(syslib) = crate::secure::installed_libraries() {
         let syslib = syslib.to_string_lossy().into_owned();
         let mut reordered = vec![syslib];
         let mut recovery_sys = false;
@@ -140,12 +163,17 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
         }
         s.libraries = reordered;
     }
-    let who = Credentials::of(&s, known)?;
-    let given = Given::of(program, known)?;
-    if who.uid != 0 && carries_capabilities(&s.path)? {
+    if has_caps {
         bring_within_reach(&s)?;
     }
     Ok((s, who, given))
+}
+
+/// Whether `path` starts with an ELF header, so it can be run through the
+/// dynamic loader directly rather than through a `#!` interpreter.
+fn is_elf(path: &str) -> bool {
+    let mut magic = [0u8; 4];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == [0x7f, b'E', b'L', b'F']
 }
 
 /// The attribute the kernel keeps the capabilities of a file's own in.
@@ -214,6 +242,7 @@ fn to_its_end(s: &Service, who: &Credentials, given: &Given) -> Result<ExitStatu
 struct Given {
     sockets: Vec<(Socket, libc::uid_t, libc::gid_t)>,
     environment: Vec<(String, String)>,
+    loader: Option<PathBuf>,
 }
 
 impl Given {
@@ -226,7 +255,7 @@ impl Given {
             None => Ok(0),
         };
         let sockets = program.sockets.iter().map(|s| Ok((s.clone(), id(&s.user)?, id(&s.group)?))).collect::<Result<Vec<_>>>()?;
-        Ok(Self { sockets, environment: program.environment.clone() })
+        Ok(Self { sockets, environment: program.environment.clone(), loader: None })
     }
 
     /// Make each socket, as init makes them afresh every time it starts
@@ -458,7 +487,6 @@ fn supervise(s: &Service, who: &Credentials, given: &Given) -> ! {
 
 /// Start the program and wait for it to end.
 fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
-    use std::io::Read;
     let handed = given.make()?;
     let mut cmd = command(s, who, given, &handed);
     cmd.stderr(Stdio::piped());
@@ -500,7 +528,14 @@ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
 /// as `who`. Where init sets it folders of libraries of its own, they are
 /// searched after those it is given here.
 fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)]) -> Command {
-    let mut cmd = Command::new(&s.path);
+    let mut cmd = match &given.loader {
+        Some(loader) => {
+            let mut cmd = Command::new(loader);
+            cmd.arg(&s.path);
+            cmd
+        }
+        None => Command::new(&s.path),
+    };
     cmd.args(&s.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut libraries = s.libraries.clone();
     for (name, value) in &given.environment {
@@ -621,11 +656,22 @@ pub fn reachable() -> bool {
     }
 }
 
-/// A process already running `path`.
+/// A process already running `path`, either directly or through the
+/// installed system's dynamic loader.
 pub fn running(path: &str) -> Option<u32> {
+    let target = Path::new(path);
+    let loader = crate::secure::installed_runtime().map(|(loader, _)| loader);
     fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
         let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-        (fs::read_link(e.path().join("exe")).ok()? == Path::new(path)).then_some(pid)
+        let exe = fs::read_link(e.path().join("exe")).ok()?;
+        if exe == target {
+            return Some(pid);
+        }
+        if loader.as_deref() == Some(exe.as_path()) {
+            let cmdline = fs::read(e.path().join("cmdline")).ok()?;
+            return (cmdline.split(|&b| b == 0).nth(1)? == path.as_bytes()).then_some(pid);
+        }
+        None
     })
 }
 
