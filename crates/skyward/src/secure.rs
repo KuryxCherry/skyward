@@ -31,9 +31,11 @@ const VENDOR_INTERFACE: &str = "ro.vndk.version";
 const RECOVERY_DESCRIPTIONS: &str = "/system/etc/vintf/manifest";
 const PHONE_DESCRIPTION: &str = "phone.xml";
 
-/// The name init knows the service directory by, and the program it runs.
+/// The name init knows the service directory by, the program it runs, and
+/// the property newer Android libbinder waits on before talking to it.
 const DIRECTORY_SERVICE: &str = "servicemanager";
 const DIRECTORY_PROGRAM: &str = "/system/bin/servicemanager";
+const DIRECTORY_READY: &str = "servicemanager.ready";
 
 /// Where init says which process each of its services runs as, one
 /// property per service, the service's name following this.
@@ -318,6 +320,13 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
         skyward_sys::set_prop("ctl.restart", DIRECTORY_SERVICE).context("have the service directory start again")?;
         answering_again(was)?;
         register_again(&registered)?;
+    }
+    // Full-system libbinder waits for servicemanager.ready=true in
+    // defaultServiceManager(), while a recovery's servicemanager does not set
+    // it; mark it ready once the directory is answering.
+    if skyward_sys::prop(DIRECTORY_READY).as_deref() != Some("true") {
+        skyward_sys::set_prop(DIRECTORY_READY, "true").context("mark the service directory ready")?;
+        skyward_sys::kmsg(&format!("{DIRECTORY_READY} set to true"))?;
     }
     Ok(())
 }

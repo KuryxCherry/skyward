@@ -119,11 +119,12 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
     let who = Credentials::of(&s, known)?;
     let mut given = Given::of(program, known)?;
     let has_caps = who.uid != 0 && carries_capabilities(&s.path)?;
-    let use_installed = (s.path.starts_with("/vendor/") || s.path.starts_with("/odm/"))
+    let vendor_or_odm = s.path.starts_with("/vendor/") || s.path.starts_with("/odm/");
+    let use_runtime = vendor_or_odm
         && !has_caps
         && Path::new(&s.path).file_name() != Some(OsStr::new("sh"))
         && is_elf(&s.path);
-    if use_installed && let Some((loader, bionic)) = crate::secure::installed_runtime() {
+    if use_runtime && let Some((loader, bionic)) = crate::secure::installed_runtime() {
         given.loader = Some(loader);
         let mut reordered = vec![bionic.to_string_lossy().into_owned()];
         if let Some(syslib) = crate::secure::installed_libraries() {
@@ -141,7 +142,7 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
             reordered.push("/system/lib64".to_string());
         }
         s.libraries = reordered;
-    } else if use_installed && let Some(syslib) = crate::secure::installed_libraries() {
+    } else if vendor_or_odm && !has_caps && let Some(syslib) = crate::secure::installed_libraries() {
         let syslib = syslib.to_string_lossy().into_owned();
         let mut reordered = vec![syslib];
         let mut recovery_sys = false;

@@ -292,6 +292,7 @@ impl Station {
             }
             Err(e) => {
                 let _ = skyward_sys::kmsg(&format!("the WLAN did not come up: {e:#}"));
+                let _ = crate::settings::save_logs(true, true);
                 self.state.power = Power::Failed(format!("{e:#}"));
             }
         }
@@ -723,6 +724,8 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if recovery_sys {
         path.push("/system/lib64".to_string());
     }
+    let stderr_path = home.join("stderr.log");
+    let stderr = fs::File::create(&stderr_path).map_or_else(|_| Stdio::null(), Stdio::from);
     let mut cmd = match &runtime {
         Some((loader, _)) => {
             let mut cmd = Process::new(loader);
@@ -738,17 +741,24 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .with_context(|| format!("start {}", cfg.supplicant))?;
+    let stderr_tail = || -> String {
+        let Ok(bytes) = fs::read(&stderr_path) else { return String::new() };
+        let start = bytes.len().saturating_sub(512);
+        let text = String::from_utf8_lossy(&bytes[start..]);
+        let trimmed = text.trim().replace('\n', " | ");
+        if trimmed.is_empty() { String::new() } else { format!(": {trimmed}") }
+    };
     let until = Instant::now() + SOCKET_WAIT;
     while !socket.exists() {
         if let Some(status) = child.try_wait().context("look at wpa_supplicant")? {
-            bail!("wpa_supplicant ended as it started: {status}");
+            bail!("wpa_supplicant ended as it started: {status}{}", stderr_tail());
         }
         if Instant::now() >= until {
             end(&mut child, None);
-            bail!("wpa_supplicant opened no control socket in {} seconds", SOCKET_WAIT.as_secs());
+            bail!("wpa_supplicant opened no control socket in {} seconds{}", SOCKET_WAIT.as_secs(), stderr_tail());
         }
         thread::sleep(Duration::from_millis(100));
     }
