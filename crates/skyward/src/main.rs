@@ -291,7 +291,13 @@ fn main() -> Result<()> {
             let slot = booted_slot()?;
             let props = skyward_info::installed_props(slot)?;
             let cfg = DeviceConfig::load(&config)?;
-            let services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
+            let services: Vec<Started> = cfg
+                .services
+                .iter()
+                .filter(|s| s.runs_on(&props) && Path::new(&s.path).is_file())
+                .cloned()
+                .map(Started::from)
+                .collect();
             let libraries = secure::libraries()?;
             services::start(&services, libraries.as_deref())?;
             keys::start(&keys::found(slot, libraries.as_deref())?.steps?, &module_folders(&cfg)?)?;
@@ -543,7 +549,14 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     {
         skyward_sys::kmsg(&format!("logd not started: {e:#}"))?;
     }
-    let services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
+    let mut services = Vec::new();
+    for s in cfg.services.iter().filter(|s| s.runs_on(&props)) {
+        if Path::new(&s.path).is_file() {
+            services.push(Started::from(s.clone()));
+        } else {
+            skyward_sys::kmsg(&format!("{} is not on the installed system, skipped", s.path))?;
+        }
+    }
     // The drivers ask for their firmware by name, and the kernel looks only
     // in folders of its own unless told to pass on what it does not find
     // there to ueventd, which looks in the recovery's firmware folders.
@@ -559,8 +572,11 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
     if !cfg.owners.is_empty() {
-        let handed = hand_over(&cfg.owners)?;
+        let (handed, missing) = hand_over(&cfg.owners)?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
+        if missing > 0 {
+            skyward_sys::kmsg(&format!("{missing} of the phone's own files did not appear, skipped"))?;
+        }
     }
     // What the phone describes is known wherever its partitions could be
     // read at all; what they say of its keys may still not be.
@@ -623,26 +639,53 @@ const FILES_MADE: std::time::Duration = std::time::Duration::from_secs(5);
 /// Give each file the phone's own init hands over as it boots to the
 /// account it names, with the mode it gives, as its chown and chmod lines
 /// do. The files are the ones the modules just loaded make, which the
-/// phone's own programs open as those accounts; one not there yet is
-/// waited for.
+/// phone's own programs open as those accounts; files not there yet are
+/// waited for together up to [`FILES_MADE`], and any that do not exist on
+/// this kernel are skipped instead of stopping startup.
 #[cfg(target_os = "android")]
-fn hand_over(owners: &[skyward_config::Owners]) -> Result<usize> {
+fn hand_over(owners: &[skyward_config::Owners]) -> Result<(usize, usize)> {
     use skyward_sys::ueventd;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    struct Pending<'a> {
+        path: &'a str,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        user: &'a str,
+        group: &'a str,
+    }
     let known = ueventd::accounts(&ueventd::PASSWD_FILES.iter().chain(&ueventd::GROUP_FILES).copied().collect::<Vec<_>>());
     let id = |name: &str| ueventd::account(&known, name).with_context(|| format!("the phone has no account named {name}"));
-    let mut handed = 0;
+    let mut pending = Vec::new();
     for run in owners {
         let (uid, gid) = (id(&run.user)?, id(&run.group)?);
         for path in &run.paths {
-            skyward_sys::wait_file(Path::new(path), FILES_MADE).context("wait for a file the modules just loaded make")?;
-            std::os::unix::fs::chown(path, Some(uid), Some(gid)).with_context(|| format!("give {path} to {}:{}", run.user, run.group))?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(run.mode))
-                .with_context(|| format!("give {path} the mode {:o}", run.mode))?;
-            handed += 1;
+            pending.push(Pending { path, uid, gid, mode: run.mode, user: &run.user, group: &run.group });
         }
     }
-    Ok(handed)
+    let deadline = Instant::now() + FILES_MADE;
+    let mut handed = 0;
+    loop {
+        let mut remaining = Vec::new();
+        for item in pending {
+            if Path::new(item.path).exists() {
+                std::os::unix::fs::chown(item.path, Some(item.uid), Some(item.gid))
+                    .with_context(|| format!("give {} to {}:{}", item.path, item.user, item.group))?;
+                std::fs::set_permissions(item.path, std::fs::Permissions::from_mode(item.mode))
+                    .with_context(|| format!("give {} the mode {:o}", item.path, item.mode))?;
+                handed += 1;
+            } else {
+                remaining.push(item);
+            }
+        }
+        pending = remaining;
+        if pending.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok((handed, pending.len()))
 }
 
 /// The folder the recovery's own programs load their libraries from.
@@ -726,9 +769,16 @@ fn mount_firmware(partition: &str) -> Result<()> {
 #[cfg(target_os = "android")]
 const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
 
-/// Set each of [`BUILD_VERSION`] to the installed system's value. An earlier
-/// run of the recovery service may have set it already, and init sets such
-/// a property only once.
+/// Optional vendor properties from the installed system that influence how
+/// its secure HALs talk to the TEE, such as selecting QSEE over SPU for
+/// Gatekeeper on builds that set `vendor.gatekeeper.disable_spu=true`.
+#[cfg(target_os = "android")]
+const OPTIONAL_PROPS: [&str; 1] = ["vendor.gatekeeper.disable_spu"];
+
+/// Set each of [`BUILD_VERSION`] to the installed system's value, and copy
+/// any present [`OPTIONAL_PROPS`] best-effort. An earlier run of the
+/// recovery service may have set a property already, and init sets `ro.`
+/// properties only once.
 #[cfg(target_os = "android")]
 fn adopt_installed_version(props: &std::collections::HashMap<String, String>) -> Result<()> {
     for name in BUILD_VERSION {
@@ -737,6 +787,16 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
             skyward_sys::set_prop(name, value)?;
         }
         skyward_sys::kmsg(&format!("{name} is the installed system's {value}"))?;
+    }
+    for name in OPTIONAL_PROPS {
+        if let Some(value) = props.get(name)
+            && skyward_sys::prop(name).as_ref() != Some(value)
+        {
+            match skyward_sys::set_prop(name, value) {
+                Ok(()) => skyward_sys::kmsg(&format!("{name} is the installed system's {value}"))?,
+                Err(e) => skyward_sys::kmsg(&format!("{name} not set to {value}: {e:#}"))?,
+            }
+        }
     }
     Ok(())
 }

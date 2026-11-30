@@ -361,22 +361,24 @@ impl Phone {
     }
 
     /// Read the descriptions of the partitions that describe the phone's
-    /// own services: each one's main description, which is the one named
-    /// after the build of the hardware where the phone says which build it
-    /// is, and every description in its folder of them, each read from the
-    /// file init puts in its place where it puts one there.
+    /// own services: each one's base `manifest.xml`, any build-specific
+    /// `manifest_<build>.xml` named after the build property when set, and
+    /// every description in its folder of them, each read from the file
+    /// init puts in its place where it puts one there.
     fn read_descriptions(&mut self) -> Result<()> {
         let put = self.put_in_place();
         for (name, build) in DESCRIBING {
             let Some(partition) = self.partitions.iter().find(|p| p.name == name) else { continue };
             let folder = partition.at.join(DESCRIPTIONS);
             let mut files = Vec::new();
-            let main = match self.properties.get(build) {
-                Some(build) if !build.is_empty() => format!("manifest_{build}.xml"),
-                _ => "manifest.xml".to_string(),
-            };
-            if folder.join(&main).is_file() {
-                files.push(main);
+            if folder.join("manifest.xml").is_file() {
+                files.push("manifest.xml".to_string());
+            }
+            if let Some(build) = self.properties.get(build).filter(|build| !build.is_empty()) {
+                let sku = format!("manifest_{build}.xml");
+                if folder.join(&sku).is_file() {
+                    files.push(sku);
+                }
             }
             files.extend(files_in(&folder.join("manifest"), "xml")?.into_iter().map(|file| format!("manifest/{file}")));
             for file in files {
@@ -449,5 +451,42 @@ mod tests {
         assert_eq!(phone.holds(&triggers(&["init", "property:vendor.ese.strongbox=NXP"])), Happens::Maybe, "one a program may set while it runs");
         assert_eq!(phone.holds(&triggers(&["property:sys.boot_completed=1", "property:ro.boot.hwc=CN"])), Happens::No);
         assert_eq!(phone.holds(&triggers(&["charger"])), Happens::No, "nothing that happens as every phone starts");
+    }
+
+    #[test]
+    fn a_partition_s_base_manifest_is_read_even_when_a_build_sku_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let vendor = dir.path().join("vendor");
+        let vintf = vendor.join("etc/vintf");
+        fs::create_dir_all(&vintf).unwrap();
+        fs::write(
+            vintf.join("manifest.xml"),
+            r#"<manifest version="1.0" type="device">
+                <hal format="hidl">
+                    <name>android.hardware.gatekeeper</name>
+                    <transport>hwbinder</transport>
+                    <fqname>@1.0::IGatekeeper/default</fqname>
+                </hal>
+            </manifest>"#,
+        )
+        .unwrap();
+        let properties: HashMap<String, String> = [("ro.boot.product.vendor.sku", "kalama")].map(|(k, v)| (k.to_string(), v.to_string())).into_iter().collect();
+        let phone = Phone::read(vec![Partition::mounted("vendor", &vendor)], properties.clone(), None).unwrap();
+        let names: Vec<String> = phone.services.iter().map(|s| s.described.name()).collect();
+        assert_eq!(names, ["android.hardware.gatekeeper@1.0::IGatekeeper/default"]);
+
+        fs::write(
+            vintf.join("manifest_kalama.xml"),
+            r#"<manifest version="1.0" type="device">
+                <hal format="aidl">
+                    <name>android.hardware.boot</name>
+                    <fqname>IBootControl/default</fqname>
+                </hal>
+            </manifest>"#,
+        )
+        .unwrap();
+        let phone = Phone::read(vec![Partition::mounted("vendor", &vendor)], properties, None).unwrap();
+        let names: Vec<String> = phone.services.iter().map(|s| s.described.name()).collect();
+        assert_eq!(names, ["android.hardware.gatekeeper@1.0::IGatekeeper/default", "android.hardware.boot.IBootControl/default"]);
     }
 }

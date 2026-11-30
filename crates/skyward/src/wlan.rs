@@ -658,12 +658,19 @@ fn place(file: &Firmware) -> Result<()> {
     let bytes = match &file.partition {
         None => held(Path::new(&file.path)).with_context(|| format!("read {}", file.path))?,
         Some(partition) => {
-            let at = Path::new(PARTITIONS).join(partition);
-            fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-            skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
-            let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
-            skyward_block::mount::umount(&at)?;
-            read?
+            let dev = Path::new(skyward_block::BY_NAME).join(partition);
+            let existing = skyward_block::mount::points_of(skyward_block::devnum(&dev)?)?;
+            match existing.first() {
+                Some(at) => held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path))?,
+                None => {
+                    let at = Path::new(PARTITIONS).join(partition);
+                    fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+                    skyward_block::mount::mount_ro(&dev, &at)?;
+                    let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
+                    skyward_block::mount::umount(&at)?;
+                    read?
+                }
+            }
         }
     };
     match bytes {
@@ -692,6 +699,11 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     let mut path: Vec<String> = cfg.libraries.clone();
     if let Some(dir) = libraries {
         path.push(dir.to_string_lossy().into_owned());
+    }
+    for shared in ["/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"] {
+        if !path.iter().any(|dir| dir == shared) {
+            path.push(shared.to_string());
+        }
     }
     let mut child = Process::new(&cfg.supplicant)
         .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])

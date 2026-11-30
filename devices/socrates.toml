@@ -17,6 +17,11 @@ sources = ["vendor_boot", "vendor_dlkm", "vendor"]
 # The Goodix GT9916S and Xiaomi touch layer are needed for PIN entry.
 load = ["xiaomi_touch", "goodix_core"]
 
+# Mount persist where qseecomd's secure storage listener looks for it, in case
+# the stock recovery leaves it unmounted.
+[partitions]
+mounted = ["persist"]
+
 # The stock touch init gives these raw-frame nodes to touch_report.
 [[owners]]
 user = "system"
