@@ -17,6 +17,11 @@ sources = ["vendor_boot", "vendor_dlkm", "vendor"]
 # The Goodix GT9916S and Xiaomi touch layer are needed for PIN entry.
 load = ["xiaomi_touch", "goodix_core"]
 
+# Show the modem firmware partition at /vendor/firmware_mnt as well as
+# /firmware so ssgtzd and the secure world loaders can read their images.
+[firmware]
+partition = "modem"
+
 # Mount persist where qseecomd's secure storage listener looks for it, in case
 # recovery leaves it unmounted.
 [partitions]

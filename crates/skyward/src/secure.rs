@@ -10,7 +10,14 @@ use std::time::{Duration, Instant};
 
 /// Where a phone keeps the bundles of shared libraries its own partitions
 /// were built against.
-const BUNDLE_DIRS: [&str; 4] = ["/mnt/system_ext/apex", "/mnt/system/system/apex", "/mnt/product/apex", "/vendor/apex"];
+const BUNDLE_DIRS: [&str; 6] = [
+    "/mnt/system_ext/apex",
+    "/system_ext/apex",
+    "/mnt/system/system/apex",
+    "/mnt/product/apex",
+    "/product/apex",
+    "/vendor/apex",
+];
 
 /// The file inside a bundle that holds its filesystem. It is stored whole,
 /// so the bundle can be opened where it lies.
@@ -46,9 +53,10 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The loader a program built to run before anything is mounted asks for,
-/// and where the installed system keeps the one it was built for: in the
-/// bundle that carries the rest of its own runtime.
+/// where the installed system carries it directly, and the runtime bundle
+/// fallback for systems that keep it only inside the bundle.
 const EARLY_LOADER: &str = "/system/bin/bootstrap/linker64";
+const INSTALLED_EARLY_LOADER: &str = "/mnt/system/system/bin/bootstrap/linker64";
 const RUNTIME_BUNDLE: &str = "com.android.runtime";
 const BUNDLE_LOADER: &str = "bin/linker64";
 
@@ -57,10 +65,12 @@ const BUNDLE_LOADER: &str = "bin/linker64";
 const SERVICE_LABELS: &str = "/mnt/system/system/etc/selinux/plat_hwservice_contexts";
 const RECOVERY_LABELS: &str = "/system/etc/selinux";
 
-/// The driver the phone's hardware services talk over, as they expect to
-/// find it and as a recovery has it.
+/// The drivers the phone's hardware and vendor services talk over, as they
+/// expect to find them and as a recovery has them.
 const HARDWARE_DRIVER: &str = "/dev/hwbinder";
 const HARDWARE_DRIVER_NODE: &str = "/dev/binderfs/hwbinder";
+const VENDOR_DRIVER: &str = "/dev/vndbinder";
+const VENDOR_DRIVER_NODE: &str = "/dev/binderfs/vndbinder";
 
 /// The directory for those services is itself one of them, and it turns
 /// itself off when the running system does not describe it.
@@ -90,10 +100,15 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // installed system's programs are loaded by the installed system's
     // loader rather than by the older one a recovery carries.
     let loader = Path::new(EARLY_LOADER);
-    let from = bundle(RUNTIME_BUNDLE)?
-        .map(|at| at.join(BUNDLE_LOADER))
-        .filter(|p| p.is_file())
-        .with_context(|| format!("the installed system carries no {RUNTIME_BUNDLE}, which holds the loader its own programs ask for"))?;
+    let installed = Path::new(INSTALLED_EARLY_LOADER);
+    let from = if installed.is_file() {
+        installed.to_path_buf()
+    } else {
+        bundle(RUNTIME_BUNDLE)?
+            .map(|at| at.join(BUNDLE_LOADER))
+            .filter(|p| p.is_file())
+            .with_context(|| format!("the installed system carries no {RUNTIME_BUNDLE}, which holds the loader its own programs ask for"))?
+    };
     let dir = loader.parent().expect("the loader is in a directory");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     // Made under the recovery's own umask the folder is root's alone, and
@@ -101,12 +116,12 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // scripts name: as the system's own folder is, it is open to all.
     fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .with_context(|| format!("open {} to every user", dir.display()))?;
-    if loader.exists() {
+    if loader.symlink_metadata().is_ok() {
         fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
     }
     std::os::unix::fs::symlink(&from, loader).with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
     let driver = Path::new(HARDWARE_DRIVER);
-    if !driver.exists() {
+    if driver.symlink_metadata().is_err() {
         std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
             .with_context(|| format!("point {HARDWARE_DRIVER} at {HARDWARE_DRIVER_NODE}"))?;
     }
@@ -116,6 +131,16 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // as the users their init scripts name.
     fs::set_permissions(driver, std::os::unix::fs::PermissionsExt::from_mode(0o666))
         .with_context(|| format!("open {HARDWARE_DRIVER} to every program"))?;
+    let vendor_driver_node = Path::new(VENDOR_DRIVER_NODE);
+    if vendor_driver_node.exists() {
+        let vendor_driver = Path::new(VENDOR_DRIVER);
+        if vendor_driver.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(vendor_driver_node, vendor_driver)
+                .with_context(|| format!("point {VENDOR_DRIVER} at {VENDOR_DRIVER_NODE}"))?;
+        }
+        fs::set_permissions(vendor_driver, std::os::unix::fs::PermissionsExt::from_mode(0o666))
+            .with_context(|| format!("open {VENDOR_DRIVER} to every program"))?;
+    }
     let from = Path::new(SERVICE_LABELS);
     let into = Path::new(RECOVERY_LABELS).join(from.file_name().expect("a named file"));
     fs::create_dir_all(RECOVERY_LABELS).with_context(|| format!("make {RECOVERY_LABELS}"))?;

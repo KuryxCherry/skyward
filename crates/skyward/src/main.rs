@@ -765,6 +765,14 @@ const FIRMWARE_SHOWN: &str = "/firmware";
 fn mount_firmware(partition: &str) -> Result<()> {
     let shown = Path::new(FIRMWARE_SHOWN);
     if skyward_block::mount::is_mount_point(shown)? {
+        if let Some(entry) = skyward_block::fstab::partition(partition)? {
+            let at = PathBuf::from(&entry.mount_point);
+            if !skyward_block::mount::is_mount_point(&at)? {
+                std::fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+                skyward_block::mount::bind(shown, &at)?;
+                skyward_sys::kmsg(&format!("{partition} already on {}, shown at {}", shown.display(), at.display()))?;
+            }
+        }
         return Ok(());
     }
     let at = skyward_block::fstab::mount(partition)?;
