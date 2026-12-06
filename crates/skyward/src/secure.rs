@@ -116,10 +116,20 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // scripts name: as the system's own folder is, it is open to all.
     fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .with_context(|| format!("open {} to every user", dir.display()))?;
-    if loader.symlink_metadata().is_ok() {
-        fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
+    // Copy onto rootfs rather than symlinking into /mnt/system so the running
+    // early loader does not pin system's block device when an install script
+    // remounts /mnt/system writable.
+    let same = loader.symlink_metadata().is_ok_and(|m| m.is_file())
+        && fs::read(&from).ok().is_some_and(|src| fs::read(loader).ok().as_deref() == Some(src.as_slice()));
+    if !same {
+        let mut part = loader.as_os_str().to_os_string();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        fs::copy(&from, &part).with_context(|| format!("copy {} to {}", from.display(), part.display()))?;
+        fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .with_context(|| format!("open {} to every user", part.display()))?;
+        fs::rename(&part, loader).with_context(|| format!("put {} in place", loader.display()))?;
     }
-    std::os::unix::fs::symlink(&from, loader).with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
     let driver = Path::new(HARDWARE_DRIVER);
     if driver.symlink_metadata().is_err() {
         std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)

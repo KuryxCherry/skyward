@@ -97,3 +97,40 @@ fn a_file_that_is_no_program_is_refused() {
     let refused = loaded::beyond(&file, &[], &[], root.path()).unwrap_err();
     assert!(format!("{refused:#}").contains(&file.display().to_string()), "{refused:#}");
 }
+
+#[test]
+fn resolving_follows_search_order_before_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let laid = laid(root.path());
+    put(&laid.own.join("extra/lib64"), "libextra.so");
+    // When `libown.so` is only in `fallback`, its `$ORIGIN/more` resolves there.
+    let resolved = loaded::resolve(&laid.program, &[laid.system.clone(), laid.bootstrap.clone()], std::slice::from_ref(&laid.own)).unwrap();
+    assert_eq!(
+        resolved,
+        [
+            laid.own.join("libown.so"),
+            laid.system.join("libshared.so"),
+            laid.own.join("more/libmore.so"),
+            laid.system.join("libdeep.so"),
+            laid.bootstrap.join("libbootstrap.so"),
+        ]
+    );
+
+    // Placing `libown.so` in `search` overrides `fallback`, and dangling
+    // symlinks (`laid.system/libbootstrap.so`) are skipped to find the real file.
+    put(&laid.system, "libown.so");
+    put(&laid.system.join("more"), "libmore.so");
+    put(&laid.system.join("extra/lib64"), "libextra.so");
+    let resolved = loaded::resolve(&laid.program, &[laid.system.clone(), laid.bootstrap.clone()], std::slice::from_ref(&laid.own)).unwrap();
+    assert_eq!(
+        resolved,
+        [
+            laid.system.join("libown.so"),
+            laid.system.join("libshared.so"),
+            laid.system.join("more/libmore.so"),
+            laid.system.join("libdeep.so"),
+            laid.bootstrap.join("libbootstrap.so"),
+            laid.system.join("extra/lib64/libextra.so"),
+        ]
+    );
+}

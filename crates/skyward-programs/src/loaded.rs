@@ -103,3 +103,30 @@ pub fn beyond(program: &Path, loader: &[PathBuf], others: &[PathBuf], placed: &P
     }
     Ok(out)
 }
+
+/// Every shared library `program` asks for, directly and recursively, found
+/// across each dependency's `DT_RUNPATH` folders first, then `search`, then
+/// `fallback`. Dangling symlinks and missing libraries are skipped so callers
+/// can stage the resolved files without failing on virtual or absent entries.
+pub fn resolve(program: &Path, search: &[PathBuf], fallback: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut asked: HashSet<String> = HashSet::from([LOADER.to_string()]);
+    let origin = program.parent().with_context(|| format!("{} is in no folder", program.display()))?;
+    let mut loading = VecDeque::from([(program.to_path_buf(), origin.to_path_buf())]);
+    let has = |folder: PathBuf, name: &str| Some(folder.join(name)).filter(|file| file.is_file());
+    while let Some((file, origin)) = loading.pop_front() {
+        let asks = asks(&file)?;
+        for name in asks.libraries {
+            if !asked.insert(name.clone()) {
+                continue;
+            }
+            let named = asks.folders.iter().map(|folder| named_from(folder, &origin));
+            if let Some(found) = named.chain(search.iter().cloned()).chain(fallback.iter().cloned()).find_map(|folder| has(folder, &name)) {
+                let folder = found.parent().expect("a file in a folder").to_path_buf();
+                out.push(found.clone());
+                loading.push_back((found, folder));
+            }
+        }
+    }
+    Ok(out)
+}

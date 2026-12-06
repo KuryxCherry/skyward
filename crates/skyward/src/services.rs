@@ -47,6 +47,12 @@ const WAITING_CALLERS: libc::c_int = 1 << 30;
 /// from.
 const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 
+/// Where long-lived services running off writable target partitions
+/// (system, system_ext, product) are staged in tmpfs/ramdisk so install
+/// scripts can unmount and remount those block devices read-write.
+const STAGED_ROOT: &str = "/skyward/run/staged";
+const STAGED_PARTITIONS: [&str; 5] = ["/mnt/system/", "/system_ext/", "/mnt/system_ext/", "/product/", "/mnt/product/"];
+
 /// Keep each program running, one thread per program: start it, and start
 /// it again whenever it exits. They are started in the order they are
 /// given, and one that says what it will be ready with holds up those
@@ -117,11 +123,150 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
         s.libraries.push(dir.to_string_lossy().into_owned());
     }
     let who = Credentials::of(&s, known)?;
-    let given = Given::of(program, known)?;
-    if who.uid != 0 && carries_capabilities(&s.path)? {
+    let mut given = Given::of(program, known)?;
+    let has_file_caps = who.uid != 0 && carries_capabilities(&s.path)?;
+    if has_file_caps {
         bring_within_reach(&s)?;
     }
+    if !s.oneshot {
+        stage_service(&mut s, &mut given, has_file_caps)?;
+    }
     Ok((s, who, given))
+}
+
+fn on_staged_partition(path: &str) -> bool {
+    STAGED_PARTITIONS.iter().any(|prefix| path.starts_with(prefix))
+}
+
+fn staged_binary_path(path: &str) -> Option<PathBuf> {
+    if !on_staged_partition(path) {
+        return None;
+    }
+    let name = Path::new(path).file_name()?;
+    Some(Path::new(STAGED_ROOT).join(name).join("bin").join(name))
+}
+
+fn ensure_public_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    let run_root = Path::new(skyward_sys::RUN);
+    for ancestor in dir.ancestors() {
+        if ancestor == run_root || !ancestor.starts_with(run_root) {
+            break;
+        }
+        fs::set_permissions(ancestor, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("open {} to every user", ancestor.display()))?;
+    }
+    Ok(())
+}
+
+fn place_with_mode(source: &Path, folder: &Path, mode: u32) -> Result<PathBuf> {
+    let to = folder.join(source.file_name().with_context(|| format!("{} names no file", source.display()))?);
+    let mut part = to.clone().into_os_string();
+    part.push(".part");
+    fs::copy(source, &part).with_context(|| format!("copy {} to {}", source.display(), Path::new(&part).display()))?;
+    fs::set_permissions(&part, fs::Permissions::from_mode(mode))
+        .with_context(|| format!("set mode {:o} on {}", mode, Path::new(&part).display()))?;
+    fs::rename(&part, &to).with_context(|| format!("put {} in place", to.display()))?;
+    Ok(to)
+}
+
+fn is_elf(path: &Path) -> Result<bool> {
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic).with_context(|| format!("read {}", path.display()))?;
+    Ok(n == 4 && magic == *b"\x7fELF")
+}
+
+/// Stage any long-lived service binary and shared libraries that live on
+/// system/system_ext/product into tmpfs so those partitions never remain busy
+/// with a read-only superblock when an install script remounts them rw.
+fn stage_service(s: &mut Service, given: &mut Given, has_file_caps: bool) -> Result<()> {
+    let binary_staged = !has_file_caps && on_staged_partition(&s.path);
+    let libs_have_staged = s.libraries.iter().any(|dir| on_staged_partition(dir));
+    let env_has_staged = given
+        .environment
+        .iter()
+        .any(|(k, v)| k == LIBRARY_PATH && v.split(':').any(on_staged_partition));
+    if !binary_staged && !libs_have_staged && !env_has_staged {
+        return Ok(());
+    }
+    let name = Path::new(&s.path)
+        .file_name()
+        .with_context(|| format!("{} has no file name", s.path))?
+        .to_string_lossy()
+        .into_owned();
+    let base_dir = Path::new(STAGED_ROOT).join(&name);
+    let dest = if binary_staged { staged_binary_path(&s.path) } else { None };
+    let already_running = match &dest {
+        Some(staged) => running(&staged.to_string_lossy()).is_some(),
+        None => running(&s.path).is_some(),
+    };
+
+    let mut staged_libs = 0usize;
+    if (libs_have_staged || env_has_staged) && is_elf(Path::new(&s.path))? {
+        let mut search: Vec<PathBuf> = s.libraries.iter().map(PathBuf::from).collect();
+        for (k, v) in &given.environment {
+            if k == LIBRARY_PATH {
+                search.extend(v.split(':').filter(|d| !d.is_empty()).map(PathBuf::from));
+            }
+        }
+        let fallback: Vec<PathBuf> = loaded::OWN_FOLDERS.iter().map(PathBuf::from).collect();
+        let resolved = loaded::resolve(Path::new(&s.path), &search, &fallback)?;
+        let to_stage: Vec<PathBuf> = resolved
+            .into_iter()
+            .filter(|lib| on_staged_partition(&lib.to_string_lossy()))
+            .collect();
+        let lib_dir = base_dir.join("lib64");
+        if !to_stage.is_empty() && !already_running {
+            ensure_public_dir(&lib_dir)?;
+            for lib in &to_stage {
+                place_with_mode(lib, &lib_dir, 0o644)?;
+            }
+        }
+        staged_libs = to_stage.len();
+        let lib_dir_str = lib_dir.to_string_lossy().into_owned();
+        let mut new_libraries = Vec::with_capacity(s.libraries.len() + 1);
+        let mut inserted = false;
+        for dir in &s.libraries {
+            if on_staged_partition(dir) {
+                if !inserted && !to_stage.is_empty() {
+                    new_libraries.push(lib_dir_str.clone());
+                    inserted = true;
+                }
+            } else {
+                new_libraries.push(dir.clone());
+            }
+        }
+        if !inserted && !to_stage.is_empty() {
+            new_libraries.push(lib_dir_str);
+        }
+        s.libraries = new_libraries;
+        given.environment.retain_mut(|(k, v)| {
+            if k != LIBRARY_PATH {
+                return true;
+            }
+            let kept: Vec<&str> = v.split(':').filter(|d| !d.is_empty() && !on_staged_partition(d)).collect();
+            *v = kept.join(":");
+            !v.is_empty()
+        });
+    }
+
+    if let Some(dest) = dest {
+        if !already_running {
+            let bin_dir = dest.parent().expect("staged binary sits in bin/");
+            ensure_public_dir(bin_dir)?;
+            place_with_mode(Path::new(&s.path), bin_dir, 0o755)?;
+            skyward_sys::kmsg(&format!(
+                "staged {} at {} ({staged_libs} libraries)",
+                s.path,
+                dest.display()
+            ))?;
+        }
+        s.path = dest.to_string_lossy().into_owned();
+    } else if staged_libs > 0 && !already_running {
+        skyward_sys::kmsg(&format!("staged {staged_libs} libraries for {}", s.path))?;
+    }
+    Ok(())
 }
 
 /// The attribute the kernel keeps the capabilities of a file's own in.
@@ -520,7 +665,7 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
     // A program run once has ended, and one between restarts has nothing in
     // memory to keep either.
     for s in services.iter().filter(|s| !s.oneshot) {
-        let Some(pid) = running(&s.path) else { continue };
+        let Some(pid) = running(&s.path).or_else(|| staged_binary_path(&s.path).and_then(|p| running(&p.to_string_lossy()))) else { continue };
         let process = Process::new(pid as i32).with_context(|| format!("open process {pid}"))?;
         for map in process.maps().with_context(|| format!("read the mappings of {}", s.path))? {
             if let MMapPath::Path(p) = map.pathname {

@@ -359,8 +359,9 @@ pub fn map_slot(slot: Slot) -> Result<SlotMaps> {
 /// of it writable, keeping in `maps` what was done.
 fn map_writable(p: &Partition, table: Vec<dm::Target>, maps: &mut SlotMaps) -> Result<()> {
     if dm::status(&p.name)?.is_none() {
-        dm::create(&p.name, &table, false)?;
+        let device = dm::create(&p.name, &table, false)?;
         maps.made.push(p.name.clone());
+        ensure_mapper_link(&p.name, &device)?;
     } else if dm::readonly(&p.name)? {
         dm::reload(&p.name, &table, false)?;
         maps.opened.push((p.name.clone(), table));
@@ -368,11 +369,38 @@ fn map_writable(p: &Partition, table: Vec<dm::Target>, maps: &mut SlotMaps) -> R
     Ok(())
 }
 
+/// Ensure `/dev/block/mapper/<name>` points to `device` so install scripts
+/// (which look up `/dev/block/mapper/<name>` immediately after `map_slot`)
+/// do not race `ueventd`.
+fn ensure_mapper_link(name: &str, device: &Path) -> Result<()> {
+    let mapper = Path::new("/dev/block/mapper");
+    let link = mapper.join(name);
+    let target = fs::canonicalize(device).unwrap_or_else(|_| device.to_path_buf());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if fs::canonicalize(&link).ok().as_deref() == Some(target.as_path()) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::create_dir_all(mapper).with_context(|| format!("create {}", mapper.display()))?;
+    let mut part = link.as_os_str().to_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let _ = fs::remove_file(&part);
+    std::os::unix::fs::symlink(device, &part).with_context(|| format!("link {} to {}", part.display(), device.display()))?;
+    fs::rename(&part, &link).with_context(|| format!("put {} in place", link.display()))
+}
+
 /// Undo [`map_slot`]: remove the mappings it made, and make those it made
 /// writable read-only again.
 pub fn unmap_slot(maps: &SlotMaps) -> Result<()> {
     for name in &maps.made {
         dm::remove(name)?;
+        let _ = fs::remove_file(Path::new("/dev/block/mapper").join(name));
     }
     for (name, table) in &maps.opened {
         dm::reload(name, table, true)?;
