@@ -7,7 +7,8 @@ use crate::image;
 use anyhow::{ensure, Context, Result};
 use skyward_vab::Slot;
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 const PARTITION: &str = "recovery";
@@ -24,11 +25,17 @@ pub fn unzip(path: &Path) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// The phone the Skyward in `image` is packed for, by its codename; none
+/// where the image is no Skyward recovery.
+pub fn made_for<R: Read + Seek>(image: &mut R) -> Result<Option<String>> {
+    let Some(config) = image::device_config(image).context("look into the image")? else { return Ok(None) };
+    let config = std::str::from_utf8(&config).context("the image's device configuration is not text")?;
+    skyward_config::codename(config).context("read the image's device configuration").map(Some)
+}
+
 /// Check that `image` is Skyward, packed for the phone `codename` names.
 pub fn check(image: &[u8], codename: &str) -> Result<()> {
-    let config = image::device_config(&mut Cursor::new(image)).context("look into the image")?.context("the image is not Skyward")?;
-    let config = std::str::from_utf8(&config).context("the image's device configuration is not text")?;
-    let named = skyward_config::codename(config).context("read the image's device configuration")?;
+    let named = made_for(&mut Cursor::new(image))?.context("the image is not Skyward")?;
     ensure!(named == codename, "the image is Skyward for {named}, not for {codename}");
     Ok(())
 }
@@ -53,6 +60,19 @@ pub fn slots(dir: &Path, next: Slot) -> Result<Vec<Slot>> {
 /// in `dir`, and read each back; `progress` hears the bytes so far, of all.
 pub fn write(dir: &Path, image: &[u8], slots: &[Slot], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
     let devices: Vec<PathBuf> = slots.iter().map(|&slot| image::device(dir, PARTITION, slot)).collect();
+    // Clear any read-only block flag left on a recovery partition before
+    // writing a newer Skyward image into it, matching `keep::Kept::write`.
+    const BLKROSET: u64 = 0x125d;
+    for device in &devices {
+        use std::os::unix::fs::FileTypeExt;
+        let file = File::open(device).with_context(|| format!("open {}", device.display()))?;
+        if file.metadata().with_context(|| format!("stat {}", device.display()))?.file_type().is_block_device() {
+            let mut writable: libc::c_int = 0;
+            if unsafe { libc::ioctl(file.as_raw_fd(), BLKROSET as _, &mut writable) } != 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| format!("let {} be written", device.display()));
+            }
+        }
+    }
     image::flash(&mut Cursor::new(image), image.len() as u64, &devices, progress)
 }
 
